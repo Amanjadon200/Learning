@@ -1,0 +1,536 @@
+# How an HTTP Request Travels Through Java, Tomcat, Servlets, and Spring Boot
+
+## 1. Introduction
+
+Before understanding Spring Boot request processing, it is important to understand how a normal Java application handles network communication.
+
+Java provides networking APIs through the `java.net` package. Using these APIs, we can create a TCP server, listen on a particular port, accept client connections, and read data from connected clients.
+
+However, Java's socket APIs do not automatically understand the HTTP protocol.
+
+HTTP parsing and request handling must be implemented by our application or delegated to an HTTP server implementation such as Apache Tomcat.
+
+Spring Boot simplifies this entire setup by configuring the web server and Spring MVC infrastructure for us.
+
+## 2. How a Plain Java Server Works
+
+Java provides classes such as:
+
+- `ServerSocket`
+- `Socket`
+- `InputStream`
+- `OutputStream`
+
+A basic TCP server can be created as follows:
+
+```java
+ServerSocket serverSocket = new ServerSocket(8080);
+
+while (true) {
+    Socket clientSocket = serverSocket.accept();
+
+    InputStream inputStream =
+        clientSocket.getInputStream();
+
+    // Read bytes from the client.
+}
+```
+
+### Execution steps
+
+1. `ServerSocket` creates a listening TCP socket on port 8080.
+2. `accept()` waits for an incoming TCP connection.
+3. When a client connects, `accept()` returns a `Socket` object representing that client connection.
+4. `getInputStream()` provides access to the bytes received from the client.
+5. Our application must interpret those bytes.
+
+For example, a browser may send:
+
+```http
+GET /users/101 HTTP/1.1
+Host: localhost:8080
+Accept: application/json
+```
+
+The input stream provides bytes. It does not automatically provide an `HttpServletRequest`.
+
+Our application would need to implement HTTP processing, including:
+
+- Reading incoming bytes.
+- Parsing the HTTP request line.
+- Identifying the HTTP method.
+- Extracting the URL and path.
+- Reading HTTP headers.
+- Reading and interpreting the request body.
+- Creating a valid HTTP response.
+- Writing the response bytes to the client.
+
+Implementing all these features manually would be a significant amount of work.
+
+We can instead use an HTTP server implementation such as Tomcat.
+
+## 3. TCP Connection vs HTTP Request
+
+These are two different concepts.
+
+**TCP connection:** Establishes a communication channel between a client and server.
+
+**HTTP request:** Application-level data transmitted through that communication channel.
+
+TCP connection establishment happens through a three-way handshake:
+
+1. SYN
+2. SYN-ACK
+3. ACK
+
+These are TCP control packets. They do not contain the HTTP request itself.
+
+After the TCP connection is established, the browser sends HTTP data through that connection.
+
+One TCP connection can carry multiple HTTP requests when HTTP keep-alive is used.
+
+Example:
+
+```text
+TCP Connection
+    |
+    |--- HTTP Request 1: GET /users
+    |--- HTTP Response 1: 200 OK
+    |
+    |--- HTTP Request 2: GET /products
+    |--- HTTP Response 2: 200 OK
+    |
+    |--- HTTP Request 3: GET /orders
+    |--- HTTP Response 3: 200 OK
+    |
+    |--- Connection remains open
+```
+
+Therefore:
+
+- One TCP connection does not necessarily mean one HTTP request.
+- Multiple HTTP requests can travel through the same persistent TCP connection.
+- A TCP connection can remain open even when no HTTP request is currently being sent.
+
+## 4. What Tomcat Does
+
+Tomcat is an HTTP server and Servlet container.
+
+When running a Spring Boot web application with embedded Tomcat, Tomcat listens on a configured port, commonly 8080.
+
+Tomcat takes responsibility for:
+
+1. Accepting TCP connections.
+2. Managing client socket connections.
+3. Reading incoming network data.
+4. Parsing HTTP requests.
+5. Creating and managing Servlet API request and response objects.
+6. Mapping requests to the appropriate servlet.
+7. Managing servlet lifecycle and invocation.
+8. Writing HTTP responses back to clients.
+
+We no longer need to manually parse HTTP bytes or construct HTTP protocol responses.
+
+Instead, we can write application-level code:
+
+```java
+@GetMapping("/users/{id}")
+public User getUser(@PathVariable Long id) {
+    return userService.getUser(id);
+}
+```
+
+Tomcat and Spring MVC manage the infrastructure required to invoke this method.
+
+## 5. How Tomcat Handles Multiple Connections
+
+Tomcat commonly uses an NIO connector.
+
+NIO stands for Non-blocking I/O.
+
+A simplified architecture contains three important components:
+
+### A. Acceptor
+
+The Acceptor accepts incoming TCP connections.
+
+When a client establishes a connection:
+
+1. The OS completes the TCP handshake.
+2. Tomcat accepts the connection.
+3. Tomcat obtains a socket channel representing that connection.
+4. The connection is registered for further network processing.
+
+Accepting a connection does not mean that an HTTP request has already reached a controller.
+
+### B. Poller
+
+Tomcat can use Java NIO's `Selector` to monitor multiple socket channels.
+
+For example:
+
+```java
+socketChannel.configureBlocking(false);
+
+socketChannel.register(
+    selector,
+    SelectionKey.OP_READ
+);
+```
+
+`OP_READ` indicates that we want to know when data is available to read.
+
+The Poller can monitor many socket connections without allocating one worker thread for every idle connection.
+
+### C. Worker Thread Pool
+
+When request processing needs to happen, Tomcat uses a worker thread from its Executor.
+
+The worker performs HTTP request processing and servlet invocation.
+
+For example:
+
+- 10,000 TCP connections may be open.
+- 50 requests may arrive around the same time.
+- Tomcat may have 200 worker threads available.
+
+The 10,000 open connections do not require 10,000 worker threads.
+
+The Poller monitors network readiness, while worker threads execute request-processing work.
+
+## 6. Where Requests Wait When All Worker Threads Are Busy
+
+There is no single universal queue containing every waiting HTTP request.
+
+Different stages have different buffering and queuing mechanisms.
+
+| Location                   | Responsibility                                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- |
+| OS listen backlog          | Holds connections that completed the TCP handshake but have not yet been accepted by the application |
+| OS socket receive buffer   | Holds incoming network bytes that have not yet been read by the application                          |
+| Tomcat Poller              | Monitors socket channels for network readiness                                                       |
+| Tomcat Executor task queue | Can hold processing tasks waiting for an available worker, depending on configuration                |
+
+Important distinctions:
+
+- The OS listen backlog is a connection queue, not an HTTP request queue.
+- The socket receive buffer stores bytes, potentially including HTTP request data.
+- The Tomcat Executor queue stores processing tasks, not necessarily raw HTTP requests.
+- Tomcat's connection limits, queue limits, and backpressure behavior depend on configuration.
+
+## 7. Servlet Container and Servlet API
+
+After Tomcat reads and parses the HTTP request, it creates or populates Servlet API objects representing the request and response.
+
+```java
+HttpServletRequest request;
+HttpServletResponse response;
+```
+
+These objects expose useful methods:
+
+```java
+request.getMethod();
+request.getRequestURI();
+request.getHeader("Accept");
+
+response.setStatus(200);
+response.setContentType("application/json");
+```
+
+Tomcat manages these objects and passes them to the appropriate servlet.
+
+In a typical Spring Boot application using Spring MVC, that servlet is `DispatcherServlet`.
+
+Conceptually:
+
+```java
+dispatcherServlet.service(request, response);
+```
+
+The same Servlet API request and response objects are passed into Spring MVC. Spring may use wrappers or abstractions around them, but it does not normally create an entirely new pair of request and response objects.
+
+## 8. DispatcherServlet: Spring MVC Front Controller
+
+`DispatcherServlet` is the Front Controller of Spring MVC.
+
+It receives HTTP requests and finds the appropriate controller method.
+
+Example:
+
+```java
+@RestController
+@RequestMapping("/users")
+public class UserController {
+
+    @GetMapping("/{id}")
+    public User getUser(@PathVariable Long id) {
+        return userService.getUser(id);
+    }
+}
+```
+
+Spring MVC uses several components to invoke the controller:
+
+### HandlerMapping
+
+Identifies which controller handler matches the incoming request.
+
+For example:
+
+```text
+GET /users/101
+```
+
+matches:
+
+```java
+@GetMapping("/{id}")
+```
+
+inside the `/users` controller.
+
+### HandlerAdapter
+
+Knows how to invoke the selected handler.
+
+### Controller
+
+Executes the application method.
+
+### Return-value handling
+
+Processes the returned value and prepares the HTTP response body.
+
+The simplified flow:
+
+```text
+HTTP Request
+     |
+     v
+DispatcherServlet
+     |
+     v
+HandlerMapping
+     |
+     v
+HandlerAdapter
+     |
+     v
+Controller
+     |
+     v
+Service
+     |
+     v
+Repository
+     |
+     v
+Database
+```
+
+## 9. How the HTTP Response Is Created
+
+Suppose the controller returns:
+
+```java
+return new User(101L, "Aman");
+```
+
+Because the controller uses `@RestController`, Spring MVC processes the returned object as a response body.
+
+A suitable `HttpMessageConverter`, commonly Jackson's JSON converter, serializes the Java object into JSON.
+
+Example:
+
+```json
+{
+  "id": 101,
+  "name": "Aman"
+}
+```
+
+Spring writes the response using the Servlet API's `HttpServletResponse`.
+
+Tomcat handles the HTTP response protocol and sends the response bytes over the client's socket.
+
+The browser receives and processes the response.
+
+## 10. What Spring Framework Provides
+
+Spring Framework provides the underlying application infrastructure:
+
+- Inversion of Control (IoC).
+- Dependency Injection (DI).
+- Bean creation and lifecycle management.
+- ApplicationContext.
+- Spring MVC.
+- DispatcherServlet.
+- Transaction management.
+- Integration with databases and persistence technologies.
+
+Example:
+
+```java
+@Service
+public class UserService {
+
+    private final UserRepository userRepository;
+
+    public UserService(UserRepository userRepository) {
+        this.userRepository = userRepository;
+    }
+}
+```
+
+Spring manages the beans and injects their dependencies.
+
+## 11. What Spring Boot Provides
+
+Spring Boot builds on top of Spring Framework and reduces manual configuration.
+
+Its major contributions include:
+
+### Auto-configuration
+
+Spring Boot checks the classpath, existing beans, and configuration properties to configure appropriate infrastructure.
+
+Examples:
+
+- Configures web infrastructure and an embedded server when the required web dependencies are present.
+- Can configure a JDBC DataSource when the necessary dependencies, driver, and configuration are available.
+- Can configure JPA infrastructure when the required JPA dependencies are available.
+
+### Embedded Tomcat
+
+Spring Boot can run Tomcat inside the application.
+
+We do not need to separately install Tomcat and deploy our application to it.
+
+### Starter Dependencies
+
+For example:
+
+```xml
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-web</artifactId>
+</dependency>
+```
+
+This starter brings in dependencies for a typical Spring MVC web application, including embedded Tomcat.
+
+### Externalized Configuration
+
+We can configure application settings through `application.properties` or `application.yml`.
+
+Example:
+
+```properties
+server.port=8081
+
+spring.datasource.url=jdbc:postgresql://localhost:5432/mydb
+spring.datasource.username=postgres
+spring.datasource.password=password
+```
+
+Spring Boot uses these properties to configure the relevant infrastructure.
+
+## 12. Complete HTTP Request Lifecycle
+
+Here is the complete journey of an HTTP request in a typical Spring Boot application:
+
+```text
+1. Browser sends an HTTP request
+             |
+             v
+2. Operating System handles TCP communication
+             |
+             v
+3. Tomcat Acceptor accepts the TCP connection
+             |
+             v
+4. Tomcat Poller monitors socket readiness
+             |
+             v
+5. Tomcat worker thread processes request work
+             |
+             v
+6. Tomcat reads and parses HTTP data
+             |
+             v
+7. Tomcat creates/populates:
+   HttpServletRequest
+   HttpServletResponse
+             |
+             v
+8. Tomcat invokes DispatcherServlet.service()
+             |
+             v
+9. Spring MVC HandlerMapping identifies
+   the matching controller
+             |
+             v
+10. HandlerAdapter invokes the controller
+             |
+             v
+11. Controller calls Service
+             |
+             v
+12. Service calls Repository
+             |
+             v
+13. Repository interacts with Database
+             |
+             v
+14. Controller returns a Java object
+             |
+             v
+15. Spring MVC serializes the object
+    using an appropriate HttpMessageConverter
+             |
+             v
+16. Spring writes the response through
+    HttpServletResponse
+             |
+             v
+17. Tomcat sends the HTTP response
+             |
+             v
+18. Browser receives the response
+```
+
+## 13. Final Responsibility Breakdown
+
+| Component                | Main responsibility                                                                     |
+| ------------------------ | --------------------------------------------------------------------------------------- |
+| Operating System         | TCP/IP networking, connection handling, socket buffers                                  |
+| JVM                      | Executes Java bytecode                                                                  |
+| Java Networking APIs     | Expose socket and networking functionality to Java applications                         |
+| Tomcat Connector         | Network connection handling and HTTP protocol processing                                |
+| Tomcat Servlet Container | Servlet lifecycle, mapping, and invocation                                              |
+| Servlet API              | Standard request, response, and servlet programming interfaces                          |
+| Spring MVC               | Request mapping, controller invocation, and response handling                           |
+| Spring Framework         | Dependency injection, IoC, bean lifecycle, and core application infrastructure          |
+| Spring Boot              | Auto-configuration, starters, embedded server setup, and simplified application startup |
+
+## Key Takeaway
+
+Without an HTTP server and Servlet container, a plain Java application using sockets must implement HTTP processing itself or use another HTTP library.
+
+Tomcat provides the HTTP server and Servlet container infrastructure, so application developers do not need to manually parse HTTP requests or construct protocol-level responses.
+
+Spring MVC provides `DispatcherServlet`, which routes incoming requests to the appropriate controller methods.
+
+Spring Framework manages application beans and dependencies.
+
+Spring Boot simplifies the configuration and startup of all these components.
+
+**In short:**
+
+- Java provides networking APIs.
+- The OS manages TCP/IP communication.
+- Tomcat handles HTTP and Servlet infrastructure.
+- Spring MVC handles controller dispatching.
+- Spring Framework provides IoC and dependency injection.
+- Spring Boot auto-configures and starts the application infrastructure.
